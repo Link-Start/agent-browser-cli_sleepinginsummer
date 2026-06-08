@@ -9,6 +9,8 @@ function platformPackageName() {
   const arch = process.arch;
   if (platform === "darwin" && arch === "arm64") return "@sleepinsummer/agent-browser-cli-darwin-arm64";
   if (platform === "darwin" && arch === "x64") return "@sleepinsummer/agent-browser-cli-darwin-x64";
+  if (platform === "linux" && arch === "x64") return "@sleepinsummer/agent-browser-cli-linux-x64";
+  if (platform === "linux" && arch === "arm64") return "@sleepinsummer/agent-browser-cli-linux-arm64";
   if (platform === "win32" && arch === "x64") return "@sleepinsummer/agent-browser-cli-win32-x64";
   throw new Error(`Unsupported platform: ${platform}-${arch}`);
 }
@@ -27,7 +29,8 @@ function resolveBinary() {
 }
 
 const bin = resolveBinary();
-const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit" });
+const env = { ...process.env, AGENT_BROWSER_CLI_PACKAGE_DIR: path.resolve(__dirname, "..") };
+const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit", env });
 if (result.error) {
   console.error(result.error.message);
   process.exit(1);

@@ -15,17 +15,56 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+let lastCommandAt = 0;
+const DEFAULT_WS_PORT = 18765;
+const CLI_API_PORT = 18767;
+let wsPort = DEFAULT_WS_PORT;
+const browserId = `browser-${crypto.randomUUID()}`;
+let profileId = null;
+let profileLabel = null;
+
+async function loadClientIdentity() {
+  const data = await chrome.storage.local.get({ profileId: null, profileLabel: null });
+  profileId = data.profileId || `profile-${crypto.randomUUID()}`;
+  profileLabel = data.profileLabel || null;
+  if (!data.profileId) await chrome.storage.local.set({ profileId });
+  return { browserId, profileId, profileLabel };
+}
+
+function withClientIdentity(payload) {
+  return Object.assign({
+    browser_id: browserId,
+    profile_id: profileId || 'profile-pending',
+    profile_label: profileLabel || undefined
+  }, payload);
+}
+
 async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'status') return handleStatus();
+  if (msg.cmd === 'setPort') return await handleSetPort(msg);
+  if (msg.cmd === 'setProfileLabel') return await handleSetProfileLabel(msg);
+  lastCommandAt = Date.now();
   if (msg.cmd === 'cookies') return await handleCookies(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
   if (msg.cmd === 'openTab') return await handleOpenTab(msg);
+  if (msg.cmd === 'closeTab') return await handleCloseTab(msg, sender);
+  if (msg.cmd === 'networkStart') return await handleNetworkStart(msg, sender);
+  if (msg.cmd === 'networkList') return await handleNetworkList(msg, sender);
+  if (msg.cmd === 'networkDetail') return await handleNetworkDetail(msg, sender);
+  if (msg.cmd === 'networkClear') return await handleNetworkClear(msg, sender);
+  if (msg.cmd === 'networkStop') return await handleNetworkStop(msg, sender);
+  if (msg.cmd === 'consoleStart') return await handleConsoleStart(msg, sender);
+  if (msg.cmd === 'consoleList') return await handleConsoleList(msg, sender);
+  if (msg.cmd === 'consoleClear') return await handleConsoleClear(msg, sender);
+  if (msg.cmd === 'consoleStop') return await handleConsoleStop(msg, sender);
+  if (msg.cmd === 'debugClearAll') return await handleDebugClearAll();
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'switch') {
         const tab = await chrome.tabs.update(msg.tabId, { active: true });
-        await chrome.windows.update(tab.windowId, { focused: true });
+        // 默认只切换 Chrome 内部 active tab，不抢占系统前台窗口。
+        if (msg.allowFocus === true && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
       } else {
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
@@ -75,7 +114,49 @@ function handleStatus() {
     ok: true,
     data: {
       wsConnected: !!ws && ws.readyState === WebSocket.OPEN,
-      wsUrl: WS_URL
+      wsUrl: getWsUrl(),
+      wsPort,
+      lastCommandAt,
+      browserId,
+      profileId,
+      profileLabel
+    }
+  };
+}
+
+async function handleSetPort(msg) {
+  const port = normalizePort(msg.port);
+  await saveWsPort(port);
+  reconnectWS();
+  return {
+    ok: true,
+    data: {
+      wsPort,
+      wsUrl: getWsUrl(),
+      wsConnected: !!ws && ws.readyState === WebSocket.OPEN
+    }
+  };
+}
+
+function normalizeProfileLabel(label) {
+  const raw = String(label || '').trim();
+  if (!raw) return null;
+  if (raw.length > 40) throw new Error('Profile Label 长度不能超过 40 个字符');
+  if (!/^[A-Za-z0-9_.-]+$/.test(raw)) throw new Error('Profile Label 只能包含英文、数字、-、_、.');
+  return raw;
+}
+
+async function handleSetProfileLabel(msg) {
+  const label = normalizeProfileLabel(msg.label);
+  profileLabel = label;
+  await chrome.storage.local.set({ profileLabel });
+  await sendTabsUpdate();
+  return {
+    ok: true,
+    data: {
+      browserId,
+      profileId,
+      profileLabel
     }
   };
 }
@@ -105,16 +186,428 @@ async function handleCookies(msg, sender) {
   }
 }
 
+
+const debugSessions = new Map();
+
+function resolveTabId(msg, sender) {
+  const tabId = Number(msg.tabId || sender.tab?.id);
+  if (!Number.isInteger(tabId) || tabId <= 0) throw new Error('no tabId');
+  return tabId;
+}
+
+function getDebugSession(tabId) {
+  let session = debugSessions.get(tabId);
+  if (!session) {
+    session = {
+      tabId,
+      attached: false,
+      network: false,
+      console: false,
+      requests: new Map(),
+      requestOrder: [],
+      logs: []
+    };
+    debugSessions.set(tabId, session);
+  }
+  return session;
+}
+
+function isDebuggerAlreadyAttachedError(error) {
+  return /Another debugger is already attached/i.test(String(error?.message || error || ''));
+}
+
+async function isDebuggerTargetAttached(tabId) {
+  try {
+    const targets = await chrome.debugger.getTargets();
+    const target = targets.find(t => t.tabId === tabId);
+    return !!target?.attached;
+  } catch (e) {
+    console.log('[TMWD-DEBUG] getTargets failed:', e.message);
+    return false;
+  }
+}
+
+async function attachDebuggerWithRecovery(tabId) {
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    return;
+  } catch (e) {
+    if (!isDebuggerAlreadyAttachedError(e)) throw e;
+
+    // daemon 非 graceful 退出时，Chrome 可能还保留本扩展的旧 attach。
+    // 这里只在 Chrome 明确报告该 tab 已 attached 后做一次 detach+retry，避免正常路径反复抖动。
+    const attached = await isDebuggerTargetAttached(tabId);
+    if (!attached) throw e;
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch (detachError) {
+      console.log('[TMWD-DEBUG] stale detach failed:', tabId, detachError.message);
+      throw e;
+    }
+    await chrome.debugger.attach({ tabId }, '1.3');
+  }
+}
+
+async function ensureDebugAttached(session) {
+  if (session.attached) return;
+  await attachDebuggerWithRecovery(session.tabId);
+  session.attached = true;
+}
+
+async function detachDebugSession(session, reason = 'manual') {
+  if (!session) return;
+  if (session.attached) {
+    try { await chrome.debugger.detach({ tabId: session.tabId }); } catch (e) {
+      console.log('[TMWD-DEBUG] detach failed:', session.tabId, reason, e.message);
+    }
+  }
+  session.attached = false;
+  session.network = false;
+  session.console = false;
+}
+
+async function detachDebugIfIdle(session) {
+  if (!session.attached || session.network || session.console) return;
+  await detachDebugSession(session, 'idle');
+}
+
+async function detachAllDebugSessions(reason = 'cleanup') {
+  const sessions = [...debugSessions.values()];
+  for (const session of sessions) {
+    session.requests.clear();
+    session.requestOrder = [];
+    session.logs = [];
+    await detachDebugSession(session, reason);
+  }
+  debugSessions.clear();
+}
+
+async function handleNetworkStart(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    await ensureDebugAttached(session);
+    await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
+    session.network = true;
+    return { ok: true, status: 'started', tabId, count: session.requestOrder.length };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleNetworkList(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    const filter = String(msg.filter || '').toLowerCase();
+    const limit = Math.max(1, Math.min(Number(msg.limit || 100), 1000));
+    let items = session.requestOrder.map(id => session.requests.get(id)).filter(Boolean);
+    if (filter) {
+      items = items.filter(item => [item.url, item.method, item.status, item.mimeType, item.resourceType].some(v => String(v || '').toLowerCase().includes(filter)));
+    }
+    items = items.slice(-limit).map(summarizeRequest);
+    return { ok: true, status: session.network ? 'started' : 'stopped', tabId, count: items.length, requests: items };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleNetworkDetail(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const requestId = String(msg.requestId || '');
+    const session = getDebugSession(tabId);
+    const item = session.requests.get(requestId);
+    if (!item) return { ok: false, error: 'unknown requestId: ' + requestId };
+    const detail = Object.assign({}, item);
+    if (item.completed && !item.failed && session.attached) {
+      try {
+        const body = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId });
+        detail.body = truncateText(body.body || '', 20000);
+        detail.base64Encoded = !!body.base64Encoded;
+        detail.bodyTruncated = String(body.body || '').length > 20000;
+      } catch (e) {
+        detail.bodyError = e.message;
+      }
+    }
+    return { ok: true, tabId, request: detail };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleNetworkClear(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    session.requests.clear();
+    session.requestOrder = [];
+    return { ok: true, status: 'cleared', tabId };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleNetworkStop(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    if (session.attached) {
+      try { await chrome.debugger.sendCommand({ tabId }, 'Network.disable', {}); } catch (_) {}
+    }
+    session.network = false;
+    session.requests.clear();
+    session.requestOrder = [];
+    await detachDebugIfIdle(session);
+    return { ok: true, status: 'stopped', cleared: true, tabId };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleConsoleStart(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    await ensureDebugAttached(session);
+    await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
+    await chrome.debugger.sendCommand({ tabId }, 'Log.enable', {}).catch(() => null);
+    session.console = true;
+    return { ok: true, status: 'started', tabId, count: session.logs.length };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleConsoleList(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    const level = String(msg.level || '').toLowerCase();
+    const limit = Math.max(1, Math.min(Number(msg.limit || 100), 1000));
+    let logs = session.logs;
+    if (level) logs = logs.filter(item => String(item.level || '').toLowerCase() === level);
+    return { ok: true, status: session.console ? 'started' : 'stopped', tabId, count: logs.length, logs: logs.slice(-limit) };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleConsoleClear(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    session.logs = [];
+    return { ok: true, status: 'cleared', tabId };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleConsoleStop(msg, sender) {
+  try {
+    const tabId = resolveTabId(msg, sender);
+    const session = getDebugSession(tabId);
+    if (session.attached) {
+      try { await chrome.debugger.sendCommand({ tabId }, 'Runtime.disable', {}); } catch (_) {}
+      try { await chrome.debugger.sendCommand({ tabId }, 'Log.disable', {}); } catch (_) {}
+    }
+    session.console = false;
+    session.logs = [];
+    await detachDebugIfIdle(session);
+    return { ok: true, status: 'stopped', cleared: true, tabId };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+function summarizeRequest(item) {
+  return {
+    requestId: item.requestId,
+    url: item.url,
+    method: item.method,
+    status: item.status,
+    mimeType: item.mimeType,
+    resourceType: item.resourceType,
+    completed: !!item.completed,
+    failed: !!item.failed,
+    errorText: item.errorText,
+    timestamp: item.timestamp
+  };
+}
+
+function rememberRequest(session, requestId) {
+  if (!session.requests.has(requestId)) session.requestOrder.push(requestId);
+  while (session.requestOrder.length > 1000) {
+    const old = session.requestOrder.shift();
+    session.requests.delete(old);
+  }
+  let item = session.requests.get(requestId);
+  if (!item) {
+    item = { requestId };
+    session.requests.set(requestId, item);
+  }
+  return item;
+}
+
+function pushLog(session, item) {
+  session.logs.push(item);
+  if (session.logs.length > 1000) session.logs.splice(0, session.logs.length - 1000);
+}
+
+function remoteObjectText(arg) {
+  if (!arg) return '';
+  if ('value' in arg) {
+    if (typeof arg.value === 'string') return truncateText(arg.value, 2000);
+    try { return truncateText(JSON.stringify(arg.value), 2000); } catch (_) { return String(arg.value); }
+  }
+  return truncateText(arg.description || arg.type || '', 2000);
+}
+
+function truncateText(text, max) {
+  const value = String(text || '');
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function onDebuggerEvent(source, method, params) {
+  const tabId = source.tabId;
+  if (!tabId) return;
+  const session = debugSessions.get(tabId);
+  if (!session) return;
+  if (method === 'Network.requestWillBeSent') {
+    const item = rememberRequest(session, params.requestId);
+    item.url = params.request?.url || item.url;
+    item.method = params.request?.method || item.method;
+    item.resourceType = params.type || item.resourceType;
+    item.timestamp = params.wallTime || params.timestamp || item.timestamp;
+    item.requestHeaders = params.request?.headers;
+  } else if (method === 'Network.responseReceived') {
+    const item = rememberRequest(session, params.requestId);
+    item.status = params.response?.status;
+    item.statusText = params.response?.statusText;
+    item.mimeType = params.response?.mimeType;
+    item.responseHeaders = params.response?.headers;
+    item.url = params.response?.url || item.url;
+    item.resourceType = params.type || item.resourceType;
+  } else if (method === 'Network.loadingFinished') {
+    const item = rememberRequest(session, params.requestId);
+    item.completed = true;
+    item.encodedDataLength = params.encodedDataLength;
+  } else if (method === 'Network.loadingFailed') {
+    const item = rememberRequest(session, params.requestId);
+    item.completed = true;
+    item.failed = true;
+    item.errorText = params.errorText;
+  } else if (method === 'Runtime.consoleAPICalled') {
+    pushLog(session, {
+      level: params.type || 'log',
+      text: (params.args || []).map(remoteObjectText).join(' '),
+      timestamp: params.timestamp || Date.now(),
+      url: params.stackTrace?.callFrames?.[0]?.url || '',
+      line: params.stackTrace?.callFrames?.[0]?.lineNumber,
+      column: params.stackTrace?.callFrames?.[0]?.columnNumber
+    });
+  } else if (method === 'Runtime.exceptionThrown') {
+    pushLog(session, {
+      level: 'error',
+      text: params.exceptionDetails?.text || params.exceptionDetails?.exception?.description || 'exception thrown',
+      timestamp: params.timestamp || Date.now(),
+      url: params.exceptionDetails?.url || '',
+      line: params.exceptionDetails?.lineNumber,
+      column: params.exceptionDetails?.columnNumber
+    });
+  } else if (method === 'Log.entryAdded') {
+    const e = params.entry || {};
+    pushLog(session, {
+      level: e.level || 'log',
+      text: e.text || '',
+      timestamp: e.timestamp || Date.now(),
+      url: e.url || '',
+      line: e.lineNumber,
+      column: undefined
+    });
+  }
+}
+
+function onDebuggerDetach(source) {
+  if (!source.tabId) return;
+  const session = debugSessions.get(source.tabId);
+  if (session) {
+    session.attached = false;
+    session.network = false;
+    session.console = false;
+  }
+}
+
+chrome.debugger.onEvent.addListener(onDebuggerEvent);
+chrome.debugger.onDetach.addListener(onDebuggerDetach);
+
+
+
+async function handleCloseTab(msg, sender) {
+  try {
+    const tabId = Number(msg.tabId || sender.tab?.id);
+    if (!Number.isInteger(tabId) || tabId <= 0) throw new Error('tabId is required');
+    const session = debugSessions.get(tabId);
+    if (session?.attached) {
+      try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+    }
+    debugSessions.delete(tabId);
+    await chrome.tabs.remove(tabId);
+    return { ok: true, data: { status: 'success', tabId } };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function handleDebugClearAll() {
+  const tabIds = [...debugSessions.keys()];
+  await detachAllDebugSessions('debugClearAll');
+  return { ok: true, status: 'cleared', tabs: tabIds.length };
+}
+
 async function handleOpenTab(msg) {
   try {
     const url = normalizeOpenUrl(msg.url);
     const active = msg.active !== false;
+    if (msg.window === true) {
+      // window 模式默认不聚焦，避免新窗口打断用户当前工作区。
+      const win = await chrome.windows.create({ url, focused: msg.allowFocus === true });
+      const tab = Array.isArray(win.tabs) && win.tabs.length ? win.tabs[0] : null;
+      const group = tab?.id ? await groupTabIfRequested(tab.id, msg.groupTitle) : { ok: false, skipped: true, reason: 'window created without tab info' };
+      return { ok: true, data: { id: tab?.id, url: tab?.url || url, title: tab?.title || '', active: !!tab?.active, windowId: win.id, window: true, group } };
+    }
     const tab = await chrome.tabs.create({ url, active });
-    if (active && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
-    return { ok: true, data: { id: tab.id, url: tab.url || url, title: tab.title || '', active: tab.active, windowId: tab.windowId } };
+    const group = await groupTabIfRequested(tab.id, msg.groupTitle);
+    // 默认创建/激活标签页但不聚焦浏览器窗口，避免打断当前工作区。
+    if (active && msg.allowFocus === true && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+    return { ok: true, data: { id: tab.id, url: tab.url || url, title: tab.title || '', active: tab.active, windowId: tab.windowId, window: false, group } };
   } catch (e) {
     return { ok: false, error: e.message };
   }
+}
+
+async function groupTabIfRequested(tabId, title) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return null;
+  if (!chrome.tabs?.group || !chrome.tabGroups?.update) {
+    return { ok: false, skipped: true, reason: 'tabGroups API unavailable' };
+  }
+  try {
+    const existing = await findTabGroupByTitle(cleanTitle);
+    const groupId = await chrome.tabs.group(existing ? { tabIds: tabId, groupId: existing.id } : { tabIds: tabId });
+    await chrome.tabGroups.update(groupId, { title: cleanTitle });
+    return { ok: true, id: groupId, title: cleanTitle };
+  } catch (e) {
+    // 分组只是整理标签，不影响打开页面的主流程。
+    return { ok: false, skipped: true, reason: e.message };
+  }
+}
+
+async function findTabGroupByTitle(title) {
+  if (!chrome.tabGroups?.query) return null;
+  const groups = await chrome.tabGroups.query({});
+  return groups.find(group => group.title === title) || null;
 }
 
 function normalizeOpenUrl(url) {
@@ -139,9 +632,13 @@ async function handleBatch(msg, sender) {
         R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId })) });
       } else if (c.cmd === 'cdp') {
         const tabId = c.tabId || msg.tabId || sender.tab?.id;
+        if (c.method === 'Page.bringToFront' && c.allowFocus !== true && msg.allowFocus !== true) {
+          R.push({ skipped: true, reason: 'Page.bringToFront requires allowFocus=true' });
+          continue;
+        }
         if (attached !== tabId) {
           if (attached) { await chrome.debugger.detach({ tabId: attached }); attached = null; }
-          await chrome.debugger.attach({ tabId }, '1.3');
+          await attachDebuggerWithRecovery(tabId);
           attached = tabId;
         }
         R.push(await chrome.debugger.sendCommand({ tabId }, c.method, resolve$N(c.params)));
@@ -160,8 +657,11 @@ async function handleBatch(msg, sender) {
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
+  if (msg.method === 'Page.bringToFront' && msg.allowFocus !== true) {
+    return { ok: true, data: { skipped: true, reason: 'Page.bringToFront requires allowFocus=true' } };
+  }
   try {
-    await chrome.debugger.attach({ tabId }, '1.3');
+    await attachDebuggerWithRecovery(tabId);
     const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
     await chrome.debugger.detach({ tabId });
     return { ok: true, data: result };
@@ -172,6 +672,101 @@ async function handleCDP(msg, sender) {
 }
 // Filter out chrome:// and other internal tabs that can't be scripted
 const isScriptable = url => url && /^https?:/.test(url);
+
+async function injectContentScriptsIntoExistingTabs() {
+  const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
+  for (const tab of tabs) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ['config.js', 'content.js']
+      });
+    } catch (e) {
+      console.log('[TMWD-WS] Inject content script failed:', tab.id, e.message);
+    }
+  }
+}
+
+function buildDialogSuppressionScript(enabled) {
+  if (!enabled) {
+    return `(() => {
+      const state = window.__TMWD_DIALOG_SUPPRESSION__;
+      if (!state) return;
+      state.count = Math.max(0, Number(state.count || 1) - 1);
+      if (state.count > 0) return;
+      try {
+        window.alert = state.alert;
+        window.confirm = state.confirm;
+        window.prompt = state.prompt;
+      } finally {
+        delete window.__TMWD_DIALOG_SUPPRESSION__;
+      }
+    })()`;
+  }
+  return `(() => {
+    const existing = window.__TMWD_DIALOG_SUPPRESSION__;
+    if (existing) {
+      existing.count = Number(existing.count || 1) + 1;
+      return;
+    }
+    const state = {
+      count: 1,
+      alert: window.alert,
+      confirm: window.confirm,
+      prompt: window.prompt
+    };
+    window.__TMWD_DIALOG_SUPPRESSION__ = state;
+    const toast = (type, msg) => {
+      try { console.log('[TMWD] ' + type + ' suppressed during CLI command:', msg); } catch (_) {}
+      try {
+        const d = document.createElement('div');
+        d.textContent = '[' + type + '] ' + msg;
+        Object.assign(d.style, {
+          position:'fixed', top:'12px', right:'12px', zIndex:'2147483647',
+          background:'#222', color:'#fff', padding:'10px 18px', borderRadius:'8px',
+          fontSize:'14px', maxWidth:'420px', wordBreak:'break-all',
+          boxShadow:'0 4px 16px rgba(0,0,0,.3)', opacity:'1',
+          transition:'opacity .5s', pointerEvents:'none'
+        });
+        (document.body || document.documentElement).appendChild(d);
+        setTimeout(() => { d.style.opacity = '0'; }, 3000);
+        setTimeout(() => { d.remove(); }, 3600);
+      } catch (_) {}
+    };
+    window.alert = function(msg) { toast('alert', msg); };
+    window.confirm = function(msg) { toast('confirm', msg); return true; };
+    window.prompt = function(msg, def) { toast('prompt', msg); return def || null; };
+  })()`;
+}
+
+async function setDialogSuppressionByScripting(tabId, enabled) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: async (script) => await eval(script),
+      args: [buildDialogSuppressionScript(enabled)]
+    });
+    return true;
+  } catch (e) {
+    console.log('[TMWD-WS] dialog suppression scripting failed:', e.message);
+    return false;
+  }
+}
+
+async function setDialogSuppressionByCdp(tabId, enabled) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      expression: buildDialogSuppressionScript(enabled),
+      awaitPromise: true,
+      returnByValue: true
+    });
+    return true;
+  } catch (e) {
+    console.log('[TMWD-WS] dialog suppression CDP failed:', e.message);
+    return false;
+  }
+}
 
 // --- Shared page/CDP script builder core ---
 function buildExecScript(code, errorHandler) {
@@ -232,11 +827,36 @@ function buildCdpScript(code) {
 
 // --- WebSocket Client for TMWebDriver ---
 let ws = null;
-const WS_URL = 'ws://127.0.0.1:18765';
+
+function normalizePort(port) {
+  const value = Number(port);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error('端口必须是 1-65535');
+  }
+  if (value === CLI_API_PORT) {
+    throw new Error('18767 是 agent-browser-cli API 端口，请换一个插件端口');
+  }
+  return value;
+}
+
+async function loadWsPort() {
+  const data = await chrome.storage.local.get({ wsPort: DEFAULT_WS_PORT });
+  wsPort = normalizePort(data.wsPort);
+  return wsPort;
+}
+
+async function saveWsPort(port) {
+  wsPort = normalizePort(port);
+  await chrome.storage.local.set({ wsPort });
+}
+
+function getWsUrl() {
+  return `ws://127.0.0.1:${wsPort}`;
+}
 
 function scheduleProbe() {
   // Use chrome.alarms to survive MV3 service worker suspension
-  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.083 }); // ~5s
+  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.017 }); // ~1s
 }
 
 function scheduleKeepalive() {
@@ -248,7 +868,7 @@ async function isServerAlive() {
   try {
     const ctrl = new AbortController();
     setTimeout(() => ctrl.abort(), 2000);
-    await fetch('http://127.0.0.1:18765', { signal: ctrl.signal });
+    await fetch(`http://127.0.0.1:${wsPort}`, { signal: ctrl.signal });
     return true; // Got HTTP response → port is listening
   } catch (e) {
     return false; // Network error (connection refused) or timeout → server not alive
@@ -268,7 +888,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     } else {
       // Connection lost, switch to probe mode
       ws = null;
-      scheduleProbe();
+      detachAllDebugSessions('keepalive-lost').finally(() => scheduleProbe());
     }
   }
   if (alarm.name === 'tmwd-ws-probe') {
@@ -294,6 +914,7 @@ async function handleWsExec(data) {
   const newTabIds = new Set();
   const onCreated = (tab) => { newTabIds.add(tab.id); };
   chrome.tabs.onCreated.addListener(onCreated);
+  await setDialogSuppressionByScripting(tabId, true);
   try {
     let res;
     try {
@@ -317,10 +938,12 @@ async function handleWsExec(data) {
       console.log('[TMWD-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
       try {
-        await chrome.debugger.attach({ tabId }, '1.3');
+        await attachDebuggerWithRecovery(tabId);
+        await setDialogSuppressionByCdp(tabId, true);
         const cdpRes = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
           expression: wrappedCode, awaitPromise: true, returnByValue: true
         });
+        await setDialogSuppressionByCdp(tabId, false);
         await chrome.debugger.detach({ tabId });
         if (cdpRes.exceptionDetails) {
           const desc = cdpRes.exceptionDetails.exception?.description || 'CDP Error';
@@ -329,6 +952,7 @@ async function handleWsExec(data) {
           res = cdpRes.result.value;
         }
       } catch (cdpErr) {
+        try { await setDialogSuppressionByCdp(tabId, false); } catch (_) {}
         try { await chrome.debugger.detach({ tabId }); } catch (_) {}
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
@@ -342,7 +966,7 @@ async function handleWsExec(data) {
       try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
     }
     if (res?.ok) {
-      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));
+      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data ?? null, newTabs }));
     } else {
       console.log(res);
       ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs }));
@@ -350,16 +974,25 @@ async function handleWsExec(data) {
   } catch (e) {
     ws.send(JSON.stringify({ type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } }));
   } finally {
+    await setDialogSuppressionByScripting(tabId, false);
     chrome.tabs.onCreated.removeListener(onCreated);
   }
 }
 
-function connectWS() {
+async function connectWS() {
+  await loadWsPort();
   if (ws && ws.readyState <= 1) return; // CONNECTING or OPEN
+  if (!(await isServerAlive())) {
+    console.warn('[TMWD-WS] Server not ready, retrying later:', getWsUrl());
+    ws = null;
+    scheduleProbe();
+    return;
+  }
   ws = null;
-  console.log('[TMWD-WS] Connecting to', WS_URL);
+  const wsUrl = getWsUrl();
+  console.log('[TMWD-WS] Connecting to', wsUrl);
   try {
-    ws = new WebSocket(WS_URL);
+    ws = new WebSocket(wsUrl);
   } catch (e) {
     console.error('[TMWD-WS] Constructor error:', e);
     ws = null;
@@ -369,17 +1002,19 @@ function connectWS() {
   ws.onopen = async () => {
     console.log('[TMWD-WS] Connected!');
     scheduleKeepalive(); // Keep SW alive while connected
+    await loadClientIdentity();
     const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
-    ws.send(JSON.stringify({
+    ws.send(JSON.stringify(withClientIdentity({
       type: 'ext_ready',
       tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-    }));
+    })));
     console.log('[TMWD-WS] Sent ext_ready with', tabs.length, 'tabs');
   };
   ws.onmessage = async (event) => {
     try {
       const data = JSON.parse(event.data);
       if (data.id && data.code) {
+        lastCommandAt = Date.now();
         let code = data.code;
         // If code is a JSON string representing an object, parse it
         if (typeof code === 'string') {
@@ -404,30 +1039,50 @@ function connectWS() {
       console.error('[TMWD-WS] message parse error', e);
     }
   };
-  ws.onclose = () => {
+  ws.onclose = async () => {
     console.log('[TMWD-WS] Disconnected');
     ws = null;
+    // daemon crash/kill 时 server.rs 无法发送 debugClearAll，扩展必须自行释放 CDP attach。
+    await detachAllDebugSessions('ws-close');
     scheduleProbe();
   };
   ws.onerror = (e) => {
-    console.error('[TMWD-WS] Error:', e);
+    console.warn('[TMWD-WS] Connection warning:', e);
     // onclose will fire after this, which triggers reconnect
   };
 }
 
+function reconnectWS() {
+  if (ws) {
+    try { ws.onclose = null; ws.close(); } catch (_) {}
+  }
+  ws = null;
+  chrome.alarms.clear('tmwd-ws-probe');
+  chrome.alarms.clear('tmwd-ws-keepalive');
+  connectWS();
+}
+
 // Initial connect + wake-up hooks
 connectWS();
-chrome.runtime.onStartup.addListener(() => connectWS());
-chrome.runtime.onInstalled.addListener(() => connectWS());
+injectContentScriptsIntoExistingTabs();
+chrome.runtime.onStartup.addListener(() => {
+  connectWS();
+  injectContentScriptsIntoExistingTabs();
+});
+chrome.runtime.onInstalled.addListener(() => {
+  connectWS();
+  injectContentScriptsIntoExistingTabs();
+});
 
 // Sync tab list on changes
 async function sendTabsUpdate() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url) && !/streamlit/i.test(t.title));
-  ws.send(JSON.stringify({
+  await loadClientIdentity();
+  ws.send(JSON.stringify(withClientIdentity({
     type: 'tabs_update',
     tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-  }));
+  })));
 }
 chrome.tabs.onUpdated.addListener((_, changeInfo) => {
   if (changeInfo.status === 'complete') sendTabsUpdate();

@@ -9,12 +9,12 @@ Browser perception · Page control · Chrome session reuse · CDP · Conditional
 <p>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli"><img src="https://img.shields.io/badge/CLI-agentbrowsercli-2ea44f" alt="CLI agentbrowsercli"></a>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="License MIT"></a>
-  <a href="https://github.com/sleepinginsummer/agent-browser-cli"><img src="https://img.shields.io/badge/Windows-MacOS-0078D6?labelColor=0078D6&color=C0C0C0" alt="Windows/MacOS"></a>
-  <a href="https://github.com/sleepinginsummer/agent-browser-cli/releases"><img src="https://img.shields.io/badge/release-v0.2.1-blue" alt="release v0.2.1"></a>
+  <a href="https://github.com/sleepinginsummer/agent-browser-cli"><img src="https://img.shields.io/badge/sys-win%2Fmac%2Flinux-0078D6?labelColor=0078D6&color=C0C0C0" alt="sys win/mac/linux"></a>
+  <a href="https://github.com/sleepinginsummer/agent-browser-cli/releases"><img src="https://img.shields.io/badge/release-v0.3.1--beta.1-orange" alt="release v0.3.1-beta.1"></a>
   <a href="https://github.com/sleepinginsummer/agent-browser-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[AI One-Line Install](#ai-one-line-install) · [Manual Installation](#manual-installation) · [Chrome Extension](#chrome-extension) · [Update](#update) · [Uninstall](#uninstall) · [Friendly Links](#friendly-links)
+[AI One-Line Install](#ai-one-line-install) · [Manual Installation](#manual-installation) · [Chrome Extension](#chrome-extension) · [Update](#update) · [Changelog](CHANGELOG.md) · [Uninstall](#uninstall) · [Friendly Links](#friendly-links)
 
 [中文](README.md) | English
 
@@ -26,9 +26,11 @@ This project is not Selenium or Playwright. It is better suited for helping agen
 
 ## Project Info
 
-- Current version: `0.2.1`
-- Supported platforms: Windows, macOS
-- Browser: Chrome / Chromium, with `assets/tmwd_cdp_bridge` loaded
+- Current version: `0.3.1-beta.1`
+- Supported platforms: Windows (including WSL) / Mac / Linux
+- Browser: Chrome, with the `assets/tmwd_cdp_bridge` extension loaded
+- Linux prerequisite: the local Chrome / Chromium build must support loading extensions
+- WSL prerequisite: use `WSL 2.0.0+`, and preferably enable `networkingMode=mirrored` on Windows `11 22H2+` so WSL can reach the host Chrome bridge service on `localhost`
 
 ## Acknowledgements
 
@@ -51,22 +53,36 @@ Please read https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_I
 - Includes several optimizations to reduce command execution time.
 - Rust implementation for the CLI side.
 
-## Performance Reference
+## What It Can Do
 
-The following numbers are measured with the long-lived service already running and the Chrome extension already connected. Actual latency depends on page complexity, network conditions, Chrome state, and response size.
+1. Automated testing
+   It can reuse a real browser environment for page-flow validation, form submission, button clicks, navigation checks, and login-state page testing.
+2. Frontend page debugging
+   It can read the DOM, execute JS, inspect page state, and capture screenshots to help locate frontend interaction, rendering, and data issues, including backend API integration problems.
+3. Page style debugging
+   It can execute JS on real pages to modify DOM / CSS and temporarily validate styles, layout, and interaction effects. It is more of a debugging assistant than a complete design tool.
+4. Web data extraction
+   It can read page content, tables, lists, cookies, and API-related state, making it suitable for extracting data from pages that require login state.
+5. Browser operation scripting
+   It can chain operations such as opening pages, switching tabs, executing JS, taking screenshots, and uploading files into scripts for repetitive web tasks.
+6. Agent-assisted web admin operation
+   It is suitable for letting AI Agents operate existing web tools such as admin consoles, configuration pages, low-code platforms, and form systems.
+7. Page structure analysis
+   It can simplify HTML and identify main content areas and list structures, helping Agents understand complex pages faster.
+8. Security research and reverse-engineering assistance
+   It can observe page behavior in a real browser session, execute debugging scripts, and read frontend state to assist analysis of frontend logic and API calls.
 
-| Operation | Reference Latency |
-| --- | --- |
-| Open a Baidu tab | About `0.10s` |
-| Inject JS to enter a keyword and submit search | About `0.27s` |
-| Open Baidu and search “小猫” end-to-end | About `0.37s` |
-| `scan --tab --text-only` to read page text | About `0.04-0.12s` |
-| `exec 'return document.title'` for simple JS | About `0.04-0.12s` |
-| `exec 'return document.body.innerText'` to read body text | Mostly `0.04-0.05s`, occasional `0.30s` |
-| Query DOM link lists | About `0.27-0.36s` |
-| `exec --monitor` page-change summary | About `0.72-0.88s` |
+## Its Capabilities
 
-Rule of thumb: normal page reads and simple JS injection are around the `50ms` level; complex DOM queries depend on page structure and returned data size, commonly around `300ms`; `--monitor` adds page-change summary work and is usually close to `0.8s`.
+1. Scan current Chrome tabs and get page titles, URLs, and tab IDs.
+2. Switch to a specified tab and reuse existing pages and login state.
+3. Open new tabs and directly visit target URLs.
+4. Execute JavaScript in pages and read DOM, forms, state, and page data.
+5. Read cookies from the current page for login-state related tasks.
+6. Call Chrome CDP capabilities for lower-level page control.
+7. Capture page screenshots for visual inspection and page confirmation.
+8. Upload local files to web file picker inputs.
+9. Operate common page elements such as dropdowns, buttons, and forms.
 
 ## Layout
 
@@ -100,13 +116,53 @@ cargo build --release
 
 ## Chrome Extension
 
-Load this extension directory:
+1. Recommended: download `chrome-extensions.zip` from the [latest Release](https://github.com/sleepinginsummer/agent-browser-cli/releases/latest), extract it, open `chrome://extensions` in Chrome, enable `Developer mode`, click `Load unpacked`, and select the extracted `tmwd_cdp_bridge` directory.
+
+2. When building from local source, you can also load this extension directory directly:
 
 ```text
 assets/tmwd_cdp_bridge
 ```
 
-Chrome needs at least one normal web page tab open. Do not leave it only on `about:blank` or `chrome://` pages.
+3. Chrome needs at least one normal web page tab open. Do not leave it only on `about:blank` or `chrome://` pages.
+4. After the extension is connected, a Chrome extension tip badge appears on the right side of the page. The badge position is draggable and expands on hover. It auto-hides after 10 seconds without commands, and you can also click `Hide for this session` to hide it manually. Manual hiding lasts for the current service connection cycle and resets after the service disconnects after about 300 seconds and reconnects.
+
+### Custom Chrome Extension WebSocket Port
+
+- `18765`: default extension WebSocket port, used by the Chrome extension. It can be changed with `agent-browser-cli set-extension-port <port>`.
+- `18767`: CLI HTTP API port, used by the CLI to reuse the session. It cannot be used as the extension port.
+
+Change the extension port from CLI:
+
+```bash
+agent-browser-cli set-extension-port 18766
+```
+
+This command writes the config file. If the daemon is running, it restarts the daemon so the new port takes effect immediately.
+
+You can also edit the config file manually. The config file is `~/.agent-browser-cli/config.json`. It is created automatically when missing:
+
+```json
+{
+  "extension_port": 18765
+}
+```
+
+Manual edit example:
+
+```json
+{
+  "extension_port": 18766
+}
+```
+
+After manually editing the config file, run `agent-browser-cli restart` so the daemon listens on the new port.
+
+The Chrome extension popup can also update the extension port and reconnect immediately. The popup port must match the CLI `extension_port` config.
+
+### Dialog Suppression
+
+The extension no longer rewrites page `alert` / `confirm` / `prompt` globally. Native dialogs are suppressed only while a CLI page script command is running, then restored after the command finishes.
 
 ## Quick Check
 
@@ -129,36 +185,46 @@ On success, it returns:
 }
 ```
 
+### Profile Label
+
+When multiple Chrome Profiles or browser instances are connected, `profile_id` and `browser_id` are long. You can set a short label for each Chrome Profile and then use `--profile <label>`.
+
+```bash
+agent-browser-cli lookup tab <tabId>
+agent-browser-cli lookup browser <browser_id>
+agent-browser-cli profile-label set work --profile <profile_id>
+agent-browser-cli tabs --profile work
+```
+
+You can also set Profile Label from the extension popup in the corresponding Chrome Profile. The label is only an alias; internal routing still uses `browser_id:profile_id:tab_id`. If a label matches multiple profiles in the current daemon, the CLI reports ambiguity. Prefer setting labels via CLI because it checks uniqueness across currently connected profiles; the popup is a local convenience entry and cannot guarantee cross-profile uniqueness. `tabtree` uses compact output by default; pass `--full` for full URLs and session keys.
+
 ## Common Commands
 
 The README only keeps the quick entry point. For the full command list and browser operation SOP, see [skills/agent-browser-cli/SKILL.md](./skills/agent-browser-cli/SKILL.md).
 
 ```bash
 agent-browser-cli tabs
+agent-browser-cli tabtree
+agent-browser-cli tabtree --full
+agent-browser-cli tabtree --profile <profile_label>
+agent-browser-cli tabtree --tab <tabId>
+agent-browser-cli lookup tab <tabId>
+agent-browser-cli lookup browser <browser_id>
+agent-browser-cli profile-label set work --profile <profile_id>
+agent-browser-cli profile-label clear --profile <profile_id>
 ```
 
 ## Update
 
-```bash
-git pull
-cargo build --release
-./target/release/agent-browser-cli restart
+For the full version history, see [CHANGELOG.md](./CHANGELOG.md).
+
+AI one-line update:
+
+```text
+Please read https://github.com/sleepinginsummer/agent-browser-cli/blob/main/AI_INSTALL.md, follow the instructions to update the CLI, download the extension zip again to the user-specified location, ask the user to manually load the Chrome extension, and update the related SKILL.md.
 ```
 
-If the Chrome extension has updates, reload the `assets/tmwd_cdp_bridge` extension in `chrome://extensions`.
-
-Current extension bridge identifier:
-
-```js
-const TID = '__agent_browser_cli_bridge_26c9f1';
-```
-
-If you installed the skill into a global Codex/Agent directory, copy it again after updating:
-
-```bash
-mkdir -p ~/.agents/skills/agent-browser-cli
-cp skills/agent-browser-cli/SKILL.md ~/.agents/skills/agent-browser-cli/SKILL.md
-```
+If the Chrome extension has updates, download the zip again, overwrite the existing files, and reload the `assets/tmwd_cdp_bridge` extension in `chrome://extensions`.
 
 ## Uninstall
 
@@ -177,14 +243,10 @@ rm -rf ~/.agents/skills/agent-browser-cli
 
 Finally, remove the `TMWD CDP Bridge` extension from Chrome's extension management page, or remove the loaded `assets/tmwd_cdp_bridge` extension configuration.
 
-## Ports
-
-- `18765`: underlying `TMWebDriver` WebSocket, used by the Chrome extension.
-- `18767`: outer `agent-browser-cli` HTTP service, used by the CLI to reuse the session.
-
 ## Friendly Links
 
 - [LINUX DO - A New Ideal Community](https://linux.do/)
+- [GenericAgent--复旦团队研发|仅仅~3K行代码 Self-Evolving Agent](https://github.com/lsdefine/GenericAgent/tree/main)
 
 ## License
 

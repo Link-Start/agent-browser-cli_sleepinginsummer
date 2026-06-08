@@ -1,6 +1,6 @@
 {
   "name": "@sleepinsummer/agent-browser-cli",
-  "version": "0.2.1",
+  "version": "0.3.4",
   "description": "Agent-oriented browser sensing and control CLI backed by a native Rust daemon.",
   "license": "MIT",
   "bin": {
@@ -14,18 +14,31 @@
     "README.md",
     "README_EN.md",
     "AI_INSTALL.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "cargo build --release",
+    "version": "node scripts/sync-optional-deps.mjs && git add package.json package-lock.json",
+    "prepack": "node scripts/sync-optional-deps.mjs",
     "postinstall": "node npm/postinstall.js"
   },
   "optionalDependencies": {
-    "@sleepinsummer/agent-browser-cli-darwin-arm64": "0.2.1",
-    "@sleepinsummer/agent-browser-cli-darwin-x64": "0.2.1",
-    "@sleepinsummer/agent-browser-cli-win32-x64": "0.2.1"
+    "@sleepinsummer/agent-browser-cli-darwin-arm64": "0.3.4",
+    "@sleepinsummer/agent-browser-cli-darwin-x64": "0.3.4",
+    "@sleepinsummer/agent-browser-cli-linux-x64": "0.3.4",
+    "@sleepinsummer/agent-browser-cli-linux-arm64": "0.3.4",
+    "@sleepinsummer/agent-browser-cli-win32-x64": "0.3.4"
   },
   "engines": {
     "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sleepinginsummer/agent-browser-cli"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }
